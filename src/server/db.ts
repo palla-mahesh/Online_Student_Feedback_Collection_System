@@ -285,6 +285,16 @@ export function initSchema(): void {
       UNIQUE(form_id, student_id, subject_id)
     );
 
+    CREATE TABLE IF NOT EXISTS submission_timeline_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      submission_id INTEGER NOT NULL REFERENCES feedback_submissions(id) ON DELETE CASCADE,
+      event_type TEXT NOT NULL CHECK(event_type IN ('draft_saved', 'submitted', 'updated', 'ai_analyzed', 'receipt_issued')),
+      event_title TEXT NOT NULL,
+      event_detail TEXT NOT NULL DEFAULT '',
+      actor_role TEXT NOT NULL DEFAULT 'student',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_submissions_form ON feedback_submissions(form_id);
     CREATE INDEX IF NOT EXISTS idx_submissions_student ON feedback_submissions(student_id);
     CREATE INDEX IF NOT EXISTS idx_submissions_subject ON feedback_submissions(subject_id);
@@ -296,6 +306,7 @@ export function initSchema(): void {
     CREATE INDEX IF NOT EXISTS idx_fb_requests_proctor ON feedback_requests(proctor_faculty_id);
     CREATE INDEX IF NOT EXISTS idx_fb_requests_student ON feedback_requests(student_id);
     CREATE INDEX IF NOT EXISTS idx_fb_requests_subject ON feedback_requests(subject_id);
+    CREATE INDEX IF NOT EXISTS idx_timeline_sub ON submission_timeline_events(submission_id);
   `);
 
   // Idempotent column migrations for pre-existing SQLite files
@@ -997,6 +1008,100 @@ function ensureSapthagiriCurriculumSynced(): void {
       }
     }
 
+    // 8d. Seed the 59 CSE Semester 5 cohort students from sheet (24SCUBEECS / 24SCUBELCS format)
+    const cseProctorPool = allFacRows.filter((f) => f.department_id === getDeptId('CSE'));
+    const cohortRoster: Array<[string, string]> = [
+      ['24SCUBEECS1388', 'NUTHAN GOWDA S P'],
+      ['24SCUBEECS1389', 'NUTHAN PRASAD K G'],
+      ['24SCUBEECS1390', 'OJUS ANIL NAIK'],
+      ['24SCUBEECS1391', 'OMKAR UDAS THAKARKAR'],
+      ['24SCUBEECS1393', 'P AMRUTHA VARSHINI'],
+      ['24SCUBEECS1394', 'P HEMANTH KUMAR'],
+      ['24SCUBEECS1395', 'P SAHANA'],
+      ['24SCUBEECS1396', 'PAAVANI JAYARAM'],
+      ['24SCUBEECS1397', 'P KOMAL KUMAR'],
+      ['24SCUBEECS1398', 'PADMALATHA H N'],
+      ['24SCUBEECS1399', 'PADMASHREE K V'],
+      ['24SCUBEECS1401', 'PALLA VENKATA MAHESH'],
+      ['24SCUBEECS1402', 'PALLAVI D N'],
+      ['24SCUBEECS1403', 'PALLAVI K'],
+      ['24SCUBEECS1404', 'PALLAVI M'],
+      ['24SCUBEECS1405', 'PALLAVI PATIL'],
+      ['24SCUBEECS1407', 'PALLAVI S K'],
+      ['24SCUBEECS1408', 'PALLAVI T B'],
+      ['24SCUBEECS1409', 'PAMPAPATI'],
+      ['24SCUBEECS1410', 'PANDITI SRESTI RAHUL'],
+      ['24SCUBEECS1411', 'PANIBHUSHAN AARADHYA B'],
+      ['24SCUBEECS1412', 'PANDIKUNTA JASSMITHA'],
+      ['24SCUBEECS1413', 'PANKAJ GONDA S'],
+      ['24SCUBEECS1414', 'PARIKSHITH K R'],
+      ['24SCUBEECS1415', 'PARNIKA M'],
+      ['24SCUBEECS1416', 'PASALA RAVISANKAR'],
+      ['24SCUBEECS1417', 'PASUPULA KIRANKUMAR'],
+      ['24SCUBEECS1418', 'PATAN MOHAMMED GAYAS AS'],
+      ['24SCUBEECS1420', 'PAVAN B R'],
+      ['24SCUBEECS1421', 'PAVAN D'],
+      ['24SCUBEECS1422', 'PAVAN D G'],
+      ['24SCUBEECS1423', 'PAVAN G M'],
+      ['24SCUBEECS1424', 'PAVAN GOWDA M S'],
+      ['24SCUBEECS1425', 'PAVAN H D'],
+      ['24SCUBEECS1426', 'PAVAN H G'],
+      ['24SCUBEECS1427', 'PAVAN K'],
+      ['24SCUBEECS1428', 'PAVAN K'],
+      ['24SCUBEECS1429', 'PAVAN K Y'],
+      ['24SCUBEECS1430', 'PAVAN KUMAR'],
+      ['24SCUBEECS1431', 'PAVAN KUMAR L'],
+      ['24SCUBEECS1432', 'PAVAN KUMAR S'],
+      ['24SCUBEECS1433', 'PAVAN KUMAR S'],
+      ['24SCUBEECS1434', 'PAVAN KUMAR U'],
+      ['24SCUBEECS1436', 'PAVAN N'],
+      ['24SCUBEECS1437', 'PAVANA H'],
+      ['24SCUBEECS1438', 'PAVAN M C'],
+      ['24SCUBEECS1439', 'PAVANI'],
+      ['24SCUBEECS1440', 'PAVANI M S'],
+      ['24SCUBEECS1441', 'PAVITHRA B'],
+      ['24SCUBEECS1442', 'PAVITHRA C'],
+      ['24SCUBEECS1443', 'PAVITHRA N'],
+      ['24SCUBEECS1444', 'PAVITHRA S MOKASHI'],
+      ['24SCUBEECS1445', 'PAVITHRA V'],
+      ['24SCUBEECS1446', 'PAVITHRA V'],
+      ['24SCUBEECS1447', 'PAVITHRA H'],
+      ['24SCUBEECS1448', 'PAWAN KUMAR G'],
+      ['24SCUBEECS1449', 'PIHU OJHA'],
+      ['24SCUBELCS0054', 'PAVAN C (LE)'],
+      ['24SCUBELCS0055', 'PAVAN KUMAR H N (LE)'],
+    ];
+
+    const cseDeptId = getDeptId('CSE');
+    const cseCourseId = getCourseId('24BECSE');
+    const sem5Info = semAyLookup[5];
+
+    cohortRoster.forEach(([roll, fullName], idx) => {
+      const existingRoll = db.prepare(`SELECT id FROM students WHERE roll_number = ?`).get(roll);
+      if (existingRoll) return;
+      const email = `${roll.toLowerCase()}@sapthagiri.edu`;
+      let uRow = db.prepare(`SELECT id FROM users WHERE email = ?`).get(email) as { id: number } | undefined;
+      if (!uRow) {
+        const res = db
+          .prepare(
+            `INSERT INTO users (email, password_hash, full_name, role, preferred_language) VALUES (?, ?, ?, 'student', 'en')`
+          )
+          .run(email, demoPass, fullName);
+        uRow = { id: Number(res.lastInsertRowid) };
+      }
+      const existingStu = db.prepare(`SELECT id FROM students WHERE user_id = ?`).get(uRow.id);
+      if (!existingStu) {
+        const assignedProctorId =
+          cseProctorPool.length > 0
+            ? cseProctorPool[idx % cseProctorPool.length].id
+            : facMap.get('FAC-101') ?? null;
+        db.prepare(
+          `INSERT INTO students (user_id, department_id, course_id, academic_year_id, semester_id, proctor_faculty_id, roll_number, batch_year)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 2024)`
+        ).run(uRow.id, cseDeptId, cseCourseId, sem5Info.ayId, sem5Info.semId, assignedProctorId, roll);
+      }
+    });
+
     // Backfill proctor_faculty_id for any student where it is NULL
     const studentsWithoutProctor = db
       .prepare(`SELECT id, department_id, roll_number FROM students WHERE proctor_faculty_id IS NULL`)
@@ -1254,6 +1359,78 @@ function ensureSapthagiriCurriculumSynced(): void {
             sub.faculty_id,
             stu.proctor_faculty_id,
             'Semester online feedback request assigned by department faculty & proctor.'
+          );
+        }
+      }
+    }
+
+    // 12. Backfill chronological audit timeline events for submissions lacking timeline rows
+    const subsWithoutTimeline = db
+      .prepare(
+        `SELECT fs.id, fs.status, fs.is_anonymous, fs.receipt_token, fs.created_at, fs.submitted_at, fs.updated_at,
+                sub.code AS subject_code, sub.name AS subject_name,
+                ai.sentiment, ai.primary_category, ai.created_at AS ai_created_at
+         FROM feedback_submissions fs
+         JOIN subjects sub ON sub.id = fs.subject_id
+         LEFT JOIN ai_sentiment_analysis ai ON ai.submission_id = fs.id
+         WHERE NOT EXISTS (SELECT 1 FROM submission_timeline_events ste WHERE ste.submission_id = fs.id)`
+      )
+      .all() as Array<{
+      id: number;
+      status: string;
+      is_anonymous: number;
+      receipt_token: string | null;
+      created_at: string;
+      submitted_at: string;
+      updated_at: string;
+      subject_code: string;
+      subject_name: string;
+      sentiment: string | null;
+      primary_category: string | null;
+      ai_created_at: string | null;
+    }>;
+
+    const insTimeline = db.prepare(
+      `INSERT INTO submission_timeline_events (submission_id, event_type, event_title, event_detail, actor_role, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const sub of subsWithoutTimeline) {
+      if (sub.status === 'draft') {
+        insTimeline.run(
+          sub.id,
+          'draft_saved',
+          'Draft Saved',
+          `Draft evaluation saved for ${sub.subject_code} (${sub.subject_name}).`,
+          'student',
+          sub.updated_at || sub.created_at
+        );
+      } else {
+        insTimeline.run(
+          sub.id,
+          'submitted',
+          'Evaluation Submitted',
+          `Submitted ${sub.is_anonymous ? 'anonymously' : 'with student identity'} for ${sub.subject_code} (${sub.subject_name}).`,
+          'student',
+          sub.submitted_at || sub.created_at
+        );
+        const recNum = `SNPSU-REC-${String(sub.id).padStart(5, '0')}`;
+        insTimeline.run(
+          sub.id,
+          'receipt_issued',
+          'QR Verification Receipt Issued',
+          `Receipt ${recNum} generated with verifiable QR token.`,
+          'system',
+          sub.submitted_at || sub.created_at
+        );
+        if (sub.sentiment) {
+          insTimeline.run(
+            sub.id,
+            'ai_analyzed',
+            'AI Sentiment Tagged',
+            `Classified as ${sub.sentiment} under ${sub.primary_category || 'Teaching Quality'}.`,
+            'system',
+            sub.ai_created_at || sub.submitted_at || sub.created_at
           );
         }
       }

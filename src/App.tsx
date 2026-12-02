@@ -418,6 +418,7 @@ export default function App() {
 
           {page === 'feedback-history' && (
             <FeedbackHistoryView
+              isDark={isDark}
               onStartNew={() => {
                 setEditingEntry(null);
                 setPreselectedSubjectId(null);

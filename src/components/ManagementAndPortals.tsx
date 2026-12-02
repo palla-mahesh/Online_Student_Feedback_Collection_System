@@ -1858,7 +1858,7 @@ export function StudentsManagementView({ catalog }: { catalog?: CatalogData | nu
               </p>
             </div>
             <span className="font-mono text-xs text-[#1E40AF] dark:text-blue-400">
-              Format: 24SUU[PROGRAM]0001
+              Formats: 24SCUBEECS1388 · 24SUU[PROGRAM]0001
             </span>
           </div>
 
@@ -1938,7 +1938,7 @@ export function StudentsManagementView({ catalog }: { catalog?: CatalogData | nu
               Save Student Database Record (4-Digit SRN)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Create persistent student records with auto-sequenced 4-digit SRN ({newPrefix}0001), semester (1–8), and assigned proctor.
+              Create persistent student records with 4-digit SRN (e.g. 24SCUBEECS1388 or {newPrefix}0001), semester (1–8), and assigned proctor.
             </p>
           </div>
           {stuMsg && <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{stuMsg}</span>}
@@ -2389,7 +2389,7 @@ export function ProfileSettingsView({
 
     if (user.role === 'student') {
       if (!normalizedRoll || !isValidEnrollmentFormat(normalizedRoll)) {
-        setErrMsg(`Enrollment number (SRN) must follow the ${suggestedPrefix}0001 format (e.g. ${suggestedPrefix}0001).`);
+        setErrMsg(`Enrollment number (SRN) must match 24SCUBEECS1388 or ${suggestedPrefix}0001 format.`);
         return;
       }
       try {
@@ -2485,7 +2485,7 @@ export function ProfileSettingsView({
                 Academic Enrollment &amp; Semester Details
               </h3>
               <span className="font-mono text-[11px] text-[#1E40AF] dark:text-blue-400">
-                Format: {suggestedPrefix}0001
+                Formats: 24SCUBEECS1388 · {suggestedPrefix}0001
               </span>
             </div>
 
@@ -2508,7 +2508,7 @@ export function ProfileSettingsView({
                 />
                 {isRollInvalid && (
                   <p className="mt-1 text-[11px] text-red-600 dark:text-red-400">
-                    Must match 24SUUBECS0001 pattern (YY + SUU + Program + 4 digits).
+                    Must match 24SCUBEECS1388 or 24SUUBECS0001 pattern (YY + SCU/SUU + Program + 4 digits).
                   </p>
                 )}
               </div>

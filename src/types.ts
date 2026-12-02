@@ -308,3 +308,31 @@ export interface VerifiedReceiptData {
     overall_satisfaction: number;
   };
 }
+
+export interface SubmissionTimelineEvent {
+  id: number;
+  submission_id: number;
+  event_type: 'draft_saved' | 'submitted' | 'updated' | 'ai_analyzed' | 'receipt_issued';
+  event_title: string;
+  event_detail: string;
+  actor_role: string;
+  created_at: string;
+}
+
+export interface HistorySummary {
+  total_entries: number;
+  submitted_count: number;
+  draft_count: number;
+  avg_overall: number | null;
+  dimension_averages: {
+    teaching_quality: number;
+    communication: number;
+    punctuality: number;
+    subject_knowledge: number;
+    methodology: number;
+    classroom_environment: number;
+    infrastructure: number;
+    overall_satisfaction: number;
+  };
+}
+

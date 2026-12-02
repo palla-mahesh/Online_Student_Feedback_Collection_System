@@ -1,29 +1,44 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import type { ChartConfiguration } from 'chart.js/auto';
 import {
+  BarChart3,
   Bell,
   Check,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Copy,
   Download,
   Edit3,
   ExternalLink,
   Eye,
+  FileText,
+  Filter,
+  History,
+  Mic,
+  MicOff,
   QrCode,
+  RotateCcw,
   Save,
+  Search,
   Send,
   Shield,
+  SlidersHorizontal,
   Star,
+  Wand2,
   X,
 } from 'lucide-react';
 import { apiRequest, downloadAuthenticatedBlob } from '../api.ts';
 import { LANGUAGE_LABELS, TRANSLATIONS } from '../i18n.ts';
+import { ChartCard } from './ChartCard.tsx';
 import type {
   CatalogData,
   FeedbackFormItem,
+  HistorySummary,
   LanguageCode,
   PageId,
   SemesterTrackingItem,
+  SubmissionTimelineEvent,
 } from '../types.ts';
 
 interface StudentDashboardData {
@@ -121,6 +136,12 @@ export interface HistoryRow {
   roll_number?: string;
   department_name: string;
   faculty_name: string | null;
+  receipt_number?: string;
+  sentiment?: string | null;
+  primary_category?: string | null;
+  urgency_level?: string | null;
+  timeline?: SubmissionTimelineEvent[];
+  custom_responses?: Array<{ question_id: number; response_value: string; numeric_score: number | null }>;
   teaching_quality: number;
   communication: number;
   punctuality: number;
@@ -603,6 +624,113 @@ interface FeedbackSubmitViewProps {
   onDoneNavigate: (page: PageId) => void;
 }
 
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+const DEFAULT_RATINGS = {
+  teaching_quality: 4,
+  communication: 4,
+  punctuality: 5,
+  subject_knowledge: 5,
+  methodology: 4,
+  classroom_environment: 4,
+  infrastructure: 4,
+  overall_satisfaction: 4,
+};
+
+const RATING_PRESETS: Array<{
+  id: string;
+  label: string;
+  scoreSummary: string;
+  values: typeof DEFAULT_RATINGS;
+}> = [
+  {
+    id: 'exemplary',
+    label: 'Exemplary',
+    scoreSummary: '5.0',
+    values: {
+      teaching_quality: 5,
+      communication: 5,
+      punctuality: 5,
+      subject_knowledge: 5,
+      methodology: 5,
+      classroom_environment: 5,
+      infrastructure: 5,
+      overall_satisfaction: 5,
+    },
+  },
+  {
+    id: 'strong',
+    label: 'Strong',
+    scoreSummary: '4.5',
+    values: {
+      teaching_quality: 4.5,
+      communication: 4.5,
+      punctuality: 5,
+      subject_knowledge: 5,
+      methodology: 4.5,
+      classroom_environment: 4.5,
+      infrastructure: 4,
+      overall_satisfaction: 4.5,
+    },
+  },
+  {
+    id: 'satisfactory',
+    label: 'Satisfactory',
+    scoreSummary: '3.5',
+    values: {
+      teaching_quality: 3.5,
+      communication: 3.5,
+      punctuality: 4,
+      subject_knowledge: 4,
+      methodology: 3.5,
+      classroom_environment: 3.5,
+      infrastructure: 3.5,
+      overall_satisfaction: 3.5,
+    },
+  },
+  {
+    id: 'needs_attention',
+    label: 'Needs Attention',
+    scoreSummary: '2.0',
+    values: {
+      teaching_quality: 2,
+      communication: 2.5,
+      punctuality: 2.5,
+      subject_knowledge: 3,
+      methodology: 2,
+      classroom_environment: 2,
+      infrastructure: 2,
+      overall_satisfaction: 2,
+    },
+  },
+  {
+    id: 'reset',
+    label: 'Reset Default',
+    scoreSummary: '4.0',
+    values: DEFAULT_RATINGS,
+  },
+];
+
 export function FeedbackSubmitView({
   catalog,
   language,
@@ -614,6 +742,13 @@ export function FeedbackSubmitView({
 }: FeedbackSubmitViewProps) {
   const t = TRANSLATIONS[language];
   const [forms, setForms] = useState<FeedbackFormItem[]>([]);
+  const [historyEntries, setHistoryEntries] = useState<HistoryRow[]>([]);
+  const [studentMeta, setStudentMeta] = useState<{
+    department_id: number;
+    semester_id?: number;
+    roll_number?: string;
+    pendingSubjectIds: number[];
+  } | null>(null);
   const [selectedFormId, setSelectedFormId] = useState<number>(preselectedFormId || 0);
   const [departmentId, setDepartmentId] = useState<number>(0);
   const [courseId, setCourseId] = useState<number>(0);
@@ -621,46 +756,92 @@ export function FeedbackSubmitView({
   const [subjectId, setSubjectId] = useState<number>(preselectedSubjectId || 0);
   const [isAnonymous, setIsAnonymous] = useState<boolean>(true);
   const [commentText, setCommentText] = useState<string>('');
-  const [ratings, setRatings] = useState({
-    teaching_quality: 4,
-    communication: 4,
-    punctuality: 5,
-    subject_knowledge: 5,
-    methodology: 4,
-    classroom_environment: 4,
-    infrastructure: 4,
-    overall_satisfaction: 4,
-  });
+  const [ratings, setRatings] = useState(DEFAULT_RATINGS);
+  const [activePreset, setActivePreset] = useState<string>('custom');
   const [customResponses, setCustomResponses] = useState<Record<number, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  useEffect(() => {
-    apiRequest<{ forms: FeedbackFormItem[] }>('/feedback/forms').then((res) => {
-      const active = res.forms.filter((f) => f.is_active === 1);
-      setForms(active);
-      if (editingEntry) {
-        setSelectedFormId(editingEntry.form_id);
-        setSubjectId(editingEntry.subject_id);
-        setIsAnonymous(Boolean(editingEntry.is_anonymous));
-        setCommentText(editingEntry.comment_text || '');
-        setRatings({
-          teaching_quality: editingEntry.teaching_quality || 4,
-          communication: editingEntry.communication || 4,
-          punctuality: editingEntry.punctuality || 4,
-          subject_knowledge: editingEntry.subject_knowledge || 4,
-          methodology: editingEntry.methodology || 4,
-          classroom_environment: editingEntry.classroom_environment || 4,
-          infrastructure: editingEntry.infrastructure || 4,
-          overall_satisfaction: editingEntry.overall_satisfaction || 4,
-        });
-      } else if (preselectedFormId) {
-        setSelectedFormId(preselectedFormId);
-      } else if (active.length > 0 && !selectedFormId) {
-        setSelectedFormId(active[0].id);
+  // Voice dictation & AI comment polish states
+  const [isListening, setIsListening] = useState(false);
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const [interimTranscript, setInterimTranscript] = useState<string>('');
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const [aiRefining, setAiRefining] = useState(false);
+  const [aiTips, setAiTips] = useState<string[]>([]);
+
+  const loadFormsAndHistory = useCallback(async () => {
+    const [formsRes, histRes, dashRes] = await Promise.all([
+      apiRequest<{ forms: FeedbackFormItem[] }>('/feedback/forms'),
+      apiRequest<{ history: HistoryRow[] }>('/feedback/history').catch(() => ({ history: [] as HistoryRow[] })),
+      apiRequest<{
+        student: { department_id: number; roll_number: string; semester_name?: string } | null;
+        pendingRequests?: Array<{ subject_id: number }>;
+      }>('/students/dashboard').catch(() => ({ student: null, pendingRequests: [] })),
+    ]);
+
+    const active = formsRes.forms.filter((f) => f.is_active === 1);
+    setForms(active);
+    setHistoryEntries(histRes.history || []);
+
+    if (dashRes.student) {
+      const matchedSem = (catalog?.semesters ?? []).find((s) => s.name === dashRes.student?.semester_name);
+      setStudentMeta({
+        department_id: dashRes.student.department_id,
+        semester_id: matchedSem?.id,
+        roll_number: dashRes.student.roll_number,
+        pendingSubjectIds: (dashRes.pendingRequests || []).map((p) => p.subject_id),
+      });
+      if (!editingEntry && !preselectedSubjectId && departmentId === 0) {
+        setDepartmentId(dashRes.student.department_id);
+        if (matchedSem) setSemesterId(matchedSem.id);
       }
-    });
-  }, [preselectedFormId, editingEntry]);
+    }
+
+    if (editingEntry) {
+      setSelectedFormId(editingEntry.form_id);
+      setSubjectId(editingEntry.subject_id);
+      setIsAnonymous(Boolean(editingEntry.is_anonymous));
+      setCommentText(editingEntry.comment_text || '');
+      setRatings({
+        teaching_quality: editingEntry.teaching_quality || 4,
+        communication: editingEntry.communication || 4,
+        punctuality: editingEntry.punctuality || 4,
+        subject_knowledge: editingEntry.subject_knowledge || 4,
+        methodology: editingEntry.methodology || 4,
+        classroom_environment: editingEntry.classroom_environment || 4,
+        infrastructure: editingEntry.infrastructure || 4,
+        overall_satisfaction: editingEntry.overall_satisfaction || 4,
+      });
+      if (editingEntry.custom_responses?.length) {
+        const mapped: Record<number, string> = {};
+        editingEntry.custom_responses.forEach((cr) => {
+          mapped[cr.question_id] = cr.response_value;
+        });
+        setCustomResponses(mapped);
+      }
+    } else if (preselectedFormId) {
+      setSelectedFormId(preselectedFormId);
+    } else if (active.length > 0 && !selectedFormId) {
+      setSelectedFormId(active[0].id);
+    }
+  }, [catalog?.semesters, editingEntry, preselectedFormId, preselectedSubjectId]);
+
+  useEffect(() => {
+    loadFormsAndHistory();
+  }, [loadFormsAndHistory]);
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
 
   const activeForm = useMemo(
     () => forms.find((f) => f.id === selectedFormId) || forms[0] || null,
@@ -696,6 +877,77 @@ export function FeedbackSubmitView({
     [catalog, subjectId]
   );
 
+  // Build Multi-Subject Evaluation Queue for current form
+  const evaluationQueue = useMemo(() => {
+    const allSubs = catalog?.subjects ?? [];
+    let baseList = filteredSubjects;
+    if (baseList.length === 0 && studentMeta) {
+      baseList = allSubs.filter(
+        (s) =>
+          s.department_id === studentMeta.department_id &&
+          (!studentMeta.semester_id || s.semester_id === studentMeta.semester_id)
+      );
+    }
+    if (baseList.length === 0) baseList = allSubs;
+
+    const statusBySubject = new Map<number, string>();
+    (activeForm?.existingSubmissions ?? []).forEach((s) => {
+      statusBySubject.set(s.subject_id, s.status);
+    });
+
+    const pendingSet = new Set(studentMeta?.pendingSubjectIds ?? []);
+    return baseList.slice(0, 10).map((sub) => {
+      const subStatus = statusBySubject.get(sub.id);
+      const state: 'submitted' | 'draft' | 'pending' =
+        subStatus === 'submitted' ? 'submitted' : subStatus === 'draft' ? 'draft' : 'pending';
+      return {
+        subject: sub,
+        state,
+        isAssignedRequest: pendingSet.has(sub.id),
+      };
+    });
+  }, [catalog?.subjects, filteredSubjects, studentMeta, activeForm]);
+
+  const queueSubmittedCount = useMemo(
+    () => evaluationQueue.filter((q) => q.state === 'submitted').length,
+    [evaluationQueue]
+  );
+
+  function selectQueueSubject(targetSubId: number) {
+    setSubjectId(targetSubId);
+    setBanner(null);
+    setAiTips([]);
+    if (!activeForm) return;
+    const matchedDraftOrEntry = historyEntries.find(
+      (h) => h.form_id === activeForm.id && h.subject_id === targetSubId
+    );
+    if (matchedDraftOrEntry) {
+      setIsAnonymous(Boolean(matchedDraftOrEntry.is_anonymous));
+      setCommentText(matchedDraftOrEntry.comment_text || '');
+      setRatings({
+        teaching_quality: matchedDraftOrEntry.teaching_quality || 4,
+        communication: matchedDraftOrEntry.communication || 4,
+        punctuality: matchedDraftOrEntry.punctuality || 4,
+        subject_knowledge: matchedDraftOrEntry.subject_knowledge || 4,
+        methodology: matchedDraftOrEntry.methodology || 4,
+        classroom_environment: matchedDraftOrEntry.classroom_environment || 4,
+        infrastructure: matchedDraftOrEntry.infrastructure || 4,
+        overall_satisfaction: matchedDraftOrEntry.overall_satisfaction || 4,
+      });
+      const respMap: Record<number, string> = {};
+      (matchedDraftOrEntry.custom_responses ?? []).forEach((cr) => {
+        respMap[cr.question_id] = cr.response_value;
+      });
+      setCustomResponses(respMap);
+      setActivePreset('custom');
+    } else if (!editingEntry) {
+      setCommentText('');
+      setRatings(DEFAULT_RATINGS);
+      setCustomResponses({});
+      setActivePreset('reset');
+    }
+  }
+
   const alreadySubmittedForSubject = useMemo(() => {
     if (!activeForm || !subjectId || editingEntry) return false;
     return Boolean(
@@ -715,7 +967,156 @@ export function FeedbackSubmitView({
     return Math.min(100, Math.round((filled / Math.max(1, total)) * 100));
   }, [selectedFormId, subjectId, commentText, activeForm, customResponses]);
 
-  async function submitEvaluation(targetStatus: 'draft' | 'submitted', e?: FormEvent) {
+  function applyPreset(presetId: string, values: typeof DEFAULT_RATINGS) {
+    setRatings(values);
+    setActivePreset(presetId);
+  }
+
+  function updateDimensionRating(key: keyof typeof DEFAULT_RATINGS, val: number) {
+    setRatings((prev) => ({ ...prev, [key]: val }));
+    setActivePreset('custom');
+  }
+
+  function toggleVoiceDictation() {
+    setVoiceNote(null);
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setIsListening(false);
+      setInterimTranscript('');
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRecCtor) {
+      setVoiceNote(
+        'Voice dictation is not supported in this browser. Please use Chrome/Edge or select a Guided Feedback Prompt below.'
+      );
+      return;
+    }
+
+    const langTagMap: Record<LanguageCode, string> = {
+      en: 'en-IN',
+      hi: 'hi-IN',
+      kn: 'kn-IN',
+      te: 'te-IN',
+    };
+
+    const rec = new SpeechRecCtor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = langTagMap[language] || 'en-IN';
+    rec.onresult = (ev) => {
+      let finalChunk = '';
+      let interimChunk = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const resItem = ev.results[i];
+        const transcript = resItem[0]?.transcript || '';
+        if (resItem.isFinal) {
+          finalChunk += transcript + ' ';
+        } else {
+          interimChunk += transcript;
+        }
+      }
+      if (finalChunk.trim()) {
+        setCommentText((prev) => (prev.trim() ? `${prev.trim()} ${finalChunk.trim()}` : finalChunk.trim()));
+      }
+      setInterimTranscript(interimChunk);
+    };
+    rec.onerror = (ev) => {
+      setIsListening(false);
+      setInterimTranscript('');
+      setVoiceNote(`Microphone note: ${ev.error || 'Dictation paused'}.`);
+    };
+    rec.onend = () => {
+      setIsListening(false);
+      setInterimTranscript('');
+    };
+
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+      setIsListening(true);
+    } catch {
+      setVoiceNote('Unable to access microphone. Check browser site permissions.');
+      setIsListening(false);
+    }
+  }
+
+  const guidedPrompts = useMemo(() => {
+    const subjLabel = selectedSubject?.name || 'this course';
+    return [
+      {
+        label: 'Teaching Clarity',
+        snippet: `Concepts in ${subjLabel} are explained systematically with clear real-world engineering examples.`,
+      },
+      {
+        label: 'Hands-On Labs',
+        snippet: `Laboratory demonstrations and coding sessions effectively reinforce the syllabus modules.`,
+      },
+      {
+        label: 'Pacing & Problem Solving',
+        snippet: `Lecture pacing is balanced; allocating extra time for numerical derivations and past paper problems would help.`,
+      },
+      {
+        label: 'Lab Infrastructure',
+        snippet: `Classroom projection and laboratory systems worked well, though upgraded lab software packages are welcome.`,
+      },
+      {
+        label: 'Study Materials',
+        snippet: `Sharing concise unit notes and curated practice exercises ahead of internals would further improve preparation.`,
+      },
+    ];
+  }, [selectedSubject?.name]);
+
+  function appendPromptSnippet(snippet: string) {
+    setCommentText((prev) => {
+      const clean = prev.trim();
+      if (!clean) return snippet;
+      if (clean.includes(snippet)) return prev;
+      return `${clean} ${snippet}`;
+    });
+  }
+
+  async function polishCommentWithAi() {
+    if (commentText.trim().length < 6) {
+      setVoiceNote('Enter or dictate a short draft comment first so AI can refine it.');
+      return;
+    }
+    setVoiceNote(null);
+    setAiRefining(true);
+    try {
+      const res = await apiRequest<{
+        refined_comment: string;
+        constructive_tips: string[];
+      }>('/ai/refine-comment', {
+        method: 'POST',
+        body: JSON.stringify({
+          comment_text: commentText,
+          subject_name: selectedSubject?.name || 'Course Evaluation',
+          overall_satisfaction: ratings.overall_satisfaction,
+          language,
+        }),
+      });
+      if (res.refined_comment) {
+        setCommentText(res.refined_comment);
+      }
+      setAiTips(res.constructive_tips || []);
+    } catch (err) {
+      setVoiceNote(err instanceof Error ? err.message : 'Unable to refine comment right now.');
+    } finally {
+      setAiRefining(false);
+    }
+  }
+
+  async function submitEvaluation(
+    targetStatus: 'draft' | 'submitted',
+    e?: FormEvent,
+    advanceToNext = false
+  ) {
     if (e) e.preventDefault();
     if (!activeForm || !subjectId) {
       setBanner({ type: 'error', text: 'Please select a feedback campaign and subject.' });
@@ -730,23 +1131,42 @@ export function FeedbackSubmitView({
         numeric_score: q.question_type === 'star' || q.question_type === 'slider' ? Number(customResponses[q.id]) || null : null,
       }));
 
-      const res = await apiRequest<{ message: string; ai_sentiment?: string }>('/feedback/submit', {
-        method: 'POST',
-        body: JSON.stringify({
-          form_id: activeForm.id,
-          subject_id: subjectId,
-          status: targetStatus,
-          is_anonymous: isAnonymous,
-          comment_text: commentText,
-          ratings,
-          responses: responseArray,
-          allow_edit_before_deadline: Boolean(editingEntry),
-        }),
-      });
+      const res = await apiRequest<{ message: string; receipt_number?: string; ai_sentiment?: string }>(
+        '/feedback/submit',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            form_id: activeForm.id,
+            subject_id: subjectId,
+            status: targetStatus,
+            is_anonymous: isAnonymous,
+            comment_text: commentText,
+            ratings,
+            responses: responseArray,
+            allow_edit_before_deadline: Boolean(editingEntry),
+          }),
+        }
+      );
+
+      await loadFormsAndHistory();
+
+      if (advanceToNext) {
+        const nextPending = evaluationQueue.find(
+          (q) => q.subject.id !== subjectId && q.state !== 'submitted'
+        );
+        if (nextPending) {
+          selectQueueSubject(nextPending.subject.id);
+          setBanner({
+            type: 'success',
+            text: `${res.message}${res.receipt_number ? ` · Receipt ${res.receipt_number}` : ''} · Advanced to ${nextPending.subject.code}.`,
+          });
+          return;
+        }
+      }
 
       setBanner({
         type: 'success',
-        text: `${res.message}${res.ai_sentiment && res.ai_sentiment !== 'pending' ? ` · AI Sentiment: ${res.ai_sentiment}` : ''}`,
+        text: `${res.message}${res.receipt_number && targetStatus === 'submitted' ? ` · Receipt ${res.receipt_number}` : ''}${res.ai_sentiment && res.ai_sentiment !== 'pending' ? ` · AI Sentiment: ${res.ai_sentiment}` : ''}`,
       });
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Submission failed.' });
@@ -766,6 +1186,8 @@ export function FeedbackSubmitView({
     { key: 'overall_satisfaction', label: t.dimensions.overall_satisfaction, control: 'star' },
   ];
 
+  const hasNextPending = evaluationQueue.some((q) => q.subject.id !== subjectId && q.state !== 'submitted');
+
   return (
     <form onSubmit={(e) => submitEvaluation('submitted', e)} className="space-y-6">
       {/* Header + Language Switcher + Progress */}
@@ -773,7 +1195,10 @@ export function FeedbackSubmitView({
         <div className="flex flex-col justify-between gap-4 md:flex-row md:items-center">
           <div>
             <h2 className="text-xl font-bold text-slate-900 dark:text-white">{t.submitFeedbackTitle}</h2>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{t.submitFeedbackSubtitle}</p>
+            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              {t.submitFeedbackSubtitle}
+              {studentMeta?.roll_number ? ` · Active SRN: ${studentMeta.roll_number}` : ''}
+            </p>
           </div>
 
           <div className="flex items-center gap-3">
@@ -807,6 +1232,66 @@ export function FeedbackSubmitView({
           </div>
         </div>
       </div>
+
+      {/* Multi-Subject Evaluation Queue */}
+      {!editingEntry && evaluationQueue.length > 0 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111C2E]">
+          <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Multi-Subject Evaluation Queue
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Switch between queued courses seamlessly or use Save &amp; Next Subject below to work through all evaluations.
+              </p>
+            </div>
+            <span className="font-mono text-xs font-semibold text-[#1E40AF] tabular-nums dark:text-blue-400">
+              {queueSubmittedCount} / {evaluationQueue.length} Submitted
+            </span>
+          </div>
+
+          <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+            {evaluationQueue.map(({ subject, state, isAssignedRequest }) => {
+              const active = subject.id === subjectId;
+              return (
+                <button
+                  key={subject.id}
+                  type="button"
+                  onClick={() => selectQueueSubject(subject.id)}
+                  className={`flex flex-col justify-between rounded-lg border p-3 text-left transition-colors ${
+                    active
+                      ? 'border-[#1E40AF] bg-blue-50/70 dark:border-blue-500 dark:bg-blue-950/40'
+                      : 'border-slate-200 bg-slate-50/60 hover:bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/40 dark:hover:bg-slate-800/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-semibold text-[#1E40AF] dark:text-blue-400">
+                      {subject.code}
+                    </span>
+                    <span
+                      className={`text-[10px] font-semibold ${
+                        state === 'submitted'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : state === 'draft'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {state === 'submitted' ? 'Submitted' : state === 'draft' ? 'Draft' : isAssignedRequest ? 'Requested' : 'Pending'}
+                    </span>
+                  </div>
+                  <p className="mt-1 truncate text-xs font-medium text-slate-900 dark:text-slate-100">
+                    {subject.name}
+                  </p>
+                  <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    {subject.faculty_name || 'Department Faculty'}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {banner && (
         <div
@@ -918,7 +1403,7 @@ export function FeedbackSubmitView({
             <select
               value={subjectId}
               disabled={Boolean(editingEntry)}
-              onChange={(e) => setSubjectId(Number(e.target.value))}
+              onChange={(e) => selectQueueSubject(Number(e.target.value))}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             >
               {filteredSubjects.map((s) => (
@@ -943,11 +1428,38 @@ export function FeedbackSubmitView({
         </div>
       </div>
 
-      {/* 8 Rating Dimensions (Stars + Sliders) */}
+      {/* 8 Rating Dimensions + Quick Rating Presets */}
       <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111C2E]">
-        <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-          Core Academic &amp; Infrastructure Ratings
-        </h3>
+        <div className="flex flex-col justify-between gap-3 border-b border-slate-200 pb-4 lg:flex-row lg:items-center dark:border-slate-800">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Core Academic &amp; Infrastructure Ratings
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Use a quick rating preset to set a baseline, then fine-tune individual dimensions.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+            {RATING_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => applyPreset(preset.id, preset.values)}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                  activePreset === preset.id
+                    ? 'bg-white text-[#1E40AF] shadow-sm dark:bg-[#111C2E] dark:text-blue-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                }`}
+              >
+                {preset.id === 'reset' && <RotateCcw className="h-3 w-3" />}
+                <span>{preset.label}</span>
+                <span className="font-mono text-[10px] opacity-75">{preset.scoreSummary}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="mt-5 grid grid-cols-1 gap-6 md:grid-cols-2">
           {dimensionEntries.map((dim) => (
             <div key={dim.key} className="space-y-2 border-b border-slate-100 pb-4 dark:border-slate-800">
@@ -963,7 +1475,7 @@ export function FeedbackSubmitView({
                     <button
                       key={star}
                       type="button"
-                      onClick={() => setRatings((prev) => ({ ...prev, [dim.key]: star }))}
+                      onClick={() => updateDimensionRating(dim.key, star)}
                       className="rounded-md p-1 transition-transform hover:scale-110"
                       aria-label={`${dim.label} ${star} stars`}
                     >
@@ -984,7 +1496,7 @@ export function FeedbackSubmitView({
                   max={5}
                   step={0.5}
                   value={ratings[dim.key]}
-                  onChange={(e) => setRatings((prev) => ({ ...prev, [dim.key]: Number(e.target.value) }))}
+                  onChange={(e) => updateDimensionRating(dim.key, Number(e.target.value))}
                   className="w-full accent-[#1E40AF]"
                 />
               )}
@@ -1071,18 +1583,88 @@ export function FeedbackSubmitView({
         </div>
       )}
 
-      {/* Written Comments & Anonymity Toggle */}
+      {/* Written Comments, Voice Dictation, Guided Prompts & Anonymity Toggle */}
       <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111C2E]">
-        <label className="block text-sm font-semibold text-slate-900 dark:text-white">
-          {t.writtenCommentsLabel}
-        </label>
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <div>
+            <label className="block text-sm font-semibold text-slate-900 dark:text-white">
+              {t.writtenCommentsLabel}
+            </label>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Speak naturally using voice dictation, insert a guided prompt starter, or polish clarity before submitting.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleVoiceDictation}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                isListening
+                  ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              {isListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              {isListening ? 'Stop Dictation' : 'Voice Dictate'}
+            </button>
+            <button
+              type="button"
+              disabled={aiRefining}
+              onClick={polishCommentWithAi}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs font-medium text-[#1E40AF] hover:bg-blue-100 disabled:opacity-60 whitespace-nowrap dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              {aiRefining ? 'Refining...' : 'Refine Tone (AI)'}
+            </button>
+          </div>
+        </div>
+
+        {/* Guided Prompt Starters */}
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Guided Prompts:</span>
+          {guidedPrompts.map((p) => (
+            <button
+              key={p.label}
+              type="button"
+              onClick={() => appendPromptSnippet(p.snippet)}
+              className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-[#1E40AF] hover:text-[#1E40AF] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-blue-500 dark:hover:text-blue-400"
+            >
+              + {p.label}
+            </button>
+          ))}
+        </div>
+
+        {isListening && (
+          <div className="mt-2.5 rounded-lg border border-blue-200 bg-blue-50/60 px-3 py-2 text-xs text-[#1E40AF] dark:border-blue-900 dark:bg-blue-950/30 dark:text-blue-300">
+            Listening via microphone ({language.toUpperCase()})...
+            {interimTranscript ? ` "${interimTranscript}"` : ' Speak clearly to append to your comment.'}
+          </div>
+        )}
+
+        {voiceNote && (
+          <div className="mt-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+            {voiceNote}
+          </div>
+        )}
+
         <textarea
           rows={4}
           value={commentText}
           onChange={(e) => setCommentText(e.target.value)}
           placeholder={t.writtenCommentsPlaceholder}
-          className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E40AF] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+          className="mt-3 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#1E40AF] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
         />
+
+        {aiTips.length > 0 && (
+          <div className="mt-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+            <p className="font-semibold">Constructive Feedback Highlights Applied:</p>
+            <ul className="mt-1 list-disc pl-4 space-y-0.5">
+              {aiTips.map((tip, i) => (
+                <li key={i}>{tip}</li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         <div className="mt-5 flex flex-col justify-between gap-4 border-t border-slate-200 pt-5 sm:flex-row sm:items-center dark:border-slate-800">
           <label className="flex cursor-pointer items-start gap-3">
@@ -1101,7 +1683,7 @@ export function FeedbackSubmitView({
             </div>
           </label>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
               type="button"
               disabled={submitting}
@@ -1111,6 +1693,17 @@ export function FeedbackSubmitView({
               <Save className="h-4 w-4" />
               {t.saveDraft}
             </button>
+            {!editingEntry && hasNextPending && (
+              <button
+                type="button"
+                disabled={submitting || alreadySubmittedForSubject}
+                onClick={() => submitEvaluation('submitted', undefined, true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B192C] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-60 transition-colors dark:bg-slate-800 dark:hover:bg-blue-600"
+              >
+                Save &amp; Next Subject
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="submit"
               disabled={submitting || alreadySubmittedForSubject}
@@ -1127,22 +1720,35 @@ export function FeedbackSubmitView({
 }
 
 // ---------------------------------------------------------------------------
-// PAGE 7: FEEDBACK HISTORY
+// PAGE 7: ADVANCED FEEDBACK HISTORY (FILTERS, CHARTS, TIMELINE & TRANSCRIPT PDF)
 // ---------------------------------------------------------------------------
 interface FeedbackHistoryProps {
+  isDark?: boolean;
   onEditSubmission: (row: HistoryRow) => void;
   onStartNew: () => void;
   onOpenVerifiedReceipt?: (receiptNumber: string, token: string) => void;
 }
 
 export function FeedbackHistoryView({
+  isDark = false,
   onEditSubmission,
   onStartNew,
   onOpenVerifiedReceipt,
 }: FeedbackHistoryProps) {
   const [history, setHistory] = useState<HistoryRow[]>([]);
+  const [summary, setSummary] = useState<HistorySummary | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // Filters & Search
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'submitted' | 'draft'>('all');
+  const [semesterFilter, setSemesterFilter] = useState<string>('all');
+  const [minRatingFilter, setMinRatingFilter] = useState<number>(0);
+  const [chartMode, setChartMode] = useState<'bar' | 'radar'>('bar');
+
+  // Detail & Timeline Modal
   const [detailRow, setDetailRow] = useState<HistoryRow | null>(null);
+  const [detailTab, setDetailTab] = useState<'receipt' | 'timeline'>('receipt');
   const [detailQr, setDetailQr] = useState<{
     receiptNumber: string;
     receiptToken: string;
@@ -1161,13 +1767,135 @@ export function FeedbackHistoryView({
 
   useEffect(() => {
     setLoading(true);
-    apiRequest<{ history: HistoryRow[] }>('/feedback/history')
-      .then((res) => setHistory(res.history))
+    apiRequest<{ history: HistoryRow[]; summary?: HistorySummary }>('/feedback/history')
+      .then((res) => {
+        setHistory(res.history || []);
+        setSummary(res.summary || null);
+      })
       .finally(() => setLoading(false));
   }, []);
 
-  async function openReceiptModal(row: HistoryRow) {
+  const semesterOptions = useMemo(() => {
+    const set = new Set<string>();
+    history.forEach((h) => {
+      if (h.semester_name) set.add(h.semester_name);
+    });
+    return Array.from(set);
+  }, [history]);
+
+  const filteredHistory = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return history.filter((row) => {
+      if (statusFilter !== 'all' && row.status !== statusFilter) return false;
+      if (semesterFilter !== 'all' && row.semester_name !== semesterFilter) return false;
+      if (minRatingFilter > 0 && Number(row.overall_satisfaction || 0) < minRatingFilter) return false;
+      if (q) {
+        const hay = `${row.receipt_number || ''} ${row.subject_code} ${row.short_code || ''} ${row.subject_name} ${row.faculty_name || ''} ${row.comment_text || ''} ${row.form_title}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [history, searchQuery, statusFilter, semesterFilter, minRatingFilter]);
+
+  const comparisonChartConfig = useMemo<ChartConfiguration | null>(() => {
+    if (filteredHistory.length === 0) return null;
+    const sample = filteredHistory.slice(0, 6);
+
+    if (chartMode === 'radar') {
+      const topSubjects = sample.slice(0, 3);
+      const colors = [
+        { border: '#1E40AF', bg: 'rgba(30, 64, 175, 0.16)' },
+        { border: '#059669', bg: 'rgba(5, 150, 105, 0.14)' },
+        { border: '#D97706', bg: 'rgba(217, 119, 6, 0.14)' },
+      ];
+      return {
+        type: 'radar',
+        data: {
+          labels: [
+            'Teaching',
+            'Communication',
+            'Punctuality',
+            'Knowledge',
+            'Methodology',
+            'Environment',
+            'Infrastructure',
+            'Overall',
+          ],
+          datasets: topSubjects.map((row, idx) => ({
+            label: row.short_code || row.subject_code,
+            data: [
+              row.teaching_quality,
+              row.communication,
+              row.punctuality,
+              row.subject_knowledge,
+              row.methodology,
+              row.classroom_environment,
+              row.infrastructure,
+              row.overall_satisfaction,
+            ],
+            borderColor: colors[idx % colors.length].border,
+            backgroundColor: colors[idx % colors.length].bg,
+            borderWidth: 2,
+          })),
+        },
+        options: {
+          scales: {
+            r: {
+              min: 0,
+              max: 5,
+              ticks: { stepSize: 1 },
+            },
+          },
+        },
+      };
+    }
+
+    return {
+      type: 'bar',
+      data: {
+        labels: sample.map((r) => r.short_code || r.subject_code),
+        datasets: [
+          {
+            label: 'Teaching Quality',
+            data: sample.map((r) => r.teaching_quality),
+            backgroundColor: '#1E40AF',
+            borderRadius: 4,
+          },
+          {
+            label: 'Subject Knowledge',
+            data: sample.map((r) => r.subject_knowledge),
+            backgroundColor: '#0EA5E9',
+            borderRadius: 4,
+          },
+          {
+            label: 'Infrastructure',
+            data: sample.map((r) => r.infrastructure),
+            backgroundColor: '#D97706',
+            borderRadius: 4,
+          },
+          {
+            label: 'Overall Score',
+            data: sample.map((r) => r.overall_satisfaction),
+            backgroundColor: '#059669',
+            borderRadius: 4,
+          },
+        ],
+      },
+      options: {
+        scales: {
+          y: {
+            min: 0,
+            max: 5,
+            ticks: { stepSize: 1 },
+          },
+        },
+      },
+    };
+  }, [filteredHistory, chartMode]);
+
+  async function openReceiptModal(row: HistoryRow, initialTab: 'receipt' | 'timeline' = 'receipt') {
     setDetailRow(row);
+    setDetailTab(initialTab);
     setDetailQr(null);
     setQrError(null);
     try {
@@ -1213,40 +1941,230 @@ export function FeedbackHistoryView({
     }
   }
 
-  if (loading) {
-    return <div className="h-64 animate-pulse rounded-xl bg-slate-200 dark:bg-slate-800" />;
+  function downloadConsolidatedTranscript() {
+    const qs = new URLSearchParams();
+    if (statusFilter !== 'all') qs.set('status', statusFilter);
+    if (semesterFilter !== 'all') qs.set('semester', semesterFilter);
+    if (searchQuery.trim()) qs.set('q', searchQuery.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const roll = history[0]?.roll_number || 'Student';
+    downloadAuthenticatedBlob(
+      `/feedback/history/consolidated.pdf${suffix}`,
+      `SNPSU_Feedback_Transcript_${roll}.pdf`
+    );
   }
+
+  if (loading) {
+    return (
+      <div className="space-y-4">
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          {[1, 2, 3, 4].map((k) => (
+            <div key={k} className="h-24 animate-pulse rounded-xl bg-slate-200 dark:bg-slate-800" />
+          ))}
+        </div>
+        <div className="h-72 animate-pulse rounded-xl bg-slate-200 dark:bg-slate-800" />
+      </div>
+    );
+  }
+
+  const totalEntries = summary?.total_entries ?? history.length;
+  const submittedCount = summary?.submitted_count ?? history.filter((h) => h.status === 'submitted').length;
+  const draftCount = summary?.draft_count ?? history.filter((h) => h.status === 'draft').length;
+  const avgScore =
+    summary?.avg_overall ??
+    (history.length > 0
+      ? Math.round((history.reduce((s, r) => s + Number(r.overall_satisfaction || 0), 0) / history.length) * 100) / 100
+      : null);
 
   return (
     <div className="space-y-6">
+      {/* KPI Summary Strip */}
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111C2E]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Evaluations</p>
+          <p className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-white">
+            {totalEntries}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Showing {filteredHistory.length} matching filters
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111C2E]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Verified Submissions</p>
+          <p className="mt-2 font-mono text-2xl font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
+            {submittedCount}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">QR receipts &amp; PDFs active</p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111C2E]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Saved Drafts</p>
+          <p className="mt-2 font-mono text-2xl font-bold text-amber-700 tabular-nums dark:text-amber-400">
+            {draftCount}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Editable before campaign deadline</p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111C2E]">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Average Rating Given</p>
+          <p className="mt-2 font-mono text-2xl font-bold text-[#1E40AF] tabular-nums dark:text-blue-400">
+            {avgScore !== null ? `${avgScore.toFixed(2)} / 5` : '—'}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Across 8 evaluation dimensions</p>
+        </div>
+      </div>
+
+      {/* Dimension Comparison Analytics Chart */}
+      {comparisonChartConfig && (
+        <div className="space-y-3">
+          <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="h-4 w-4 text-[#1E40AF] dark:text-blue-400" />
+              <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                Evaluation Dimension Comparison Across Courses
+              </span>
+            </div>
+            <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setChartMode('bar')}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                  chartMode === 'bar'
+                    ? 'bg-white text-[#1E40AF] shadow-sm dark:bg-[#111C2E] dark:text-blue-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Course Bars
+              </button>
+              <button
+                type="button"
+                onClick={() => setChartMode('radar')}
+                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                  chartMode === 'radar'
+                    ? 'bg-white text-[#1E40AF] shadow-sm dark:bg-[#111C2E] dark:text-blue-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                8-Axis Radar
+              </button>
+            </div>
+          </div>
+          <ChartCard
+            title={chartMode === 'bar' ? 'Ratings by Subject & Dimension' : '8-Dimension Course Radar Profile'}
+            subtitle="Dynamically updates based on your active search and semester filters below"
+            config={comparisonChartConfig}
+            isDark={isDark}
+            heightClass="h-64"
+            badgeText={`${Math.min(6, filteredHistory.length)} course(s)`}
+          />
+        </div>
+      )}
+
+      {/* Search, Filters & Submission Table */}
       <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111C2E]">
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">Feedback Submission History</h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Download PDF receipts with QR verification, inspect QR codes, or edit saved drafts prior to deadlines.
+              Search past evaluations, inspect chronological audit timelines, download verified receipts, or export a consolidated PDF transcript.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {history.length > 0 && (
-              <button
-                type="button"
-                onClick={() => downloadAuthenticatedBlob('/feedback/history/export/csv', 'feedback_submission_history.csv')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download History (CSV)
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={downloadConsolidatedTranscript}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E40AF]/30 bg-blue-50/70 px-3.5 py-2 text-xs font-semibold text-[#1E40AF] hover:bg-blue-100 whitespace-nowrap dark:border-blue-500/40 dark:bg-blue-950/40 dark:text-blue-300"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Consolidated PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadAuthenticatedBlob('/feedback/history/export/csv', 'feedback_submission_history.csv')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export CSV
+                </button>
+              </>
             )}
             <button
               type="button"
               onClick={onStartNew}
-              className="rounded-lg bg-[#1E40AF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E3A8A] dark:bg-blue-600"
+              className="rounded-lg bg-[#1E40AF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E3A8A] whitespace-nowrap dark:bg-blue-600"
             >
               New Evaluation
             </button>
           </div>
         </div>
+
+        {/* Multi-Filter Controls */}
+        {history.length > 0 && (
+          <div className="mt-4 grid grid-cols-1 gap-3 border-y border-slate-200 py-4 md:grid-cols-12 dark:border-slate-800">
+            <div className="relative md:col-span-5">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search subject, faculty, receipt ID, or comment..."
+                className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-8 pr-3 text-xs text-slate-900 focus:border-[#1E40AF] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 md:col-span-3 dark:bg-slate-900">
+              {(['all', 'submitted', 'draft'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`flex-1 rounded-md px-2 py-1 text-xs font-medium capitalize transition-colors ${
+                    statusFilter === st
+                      ? 'bg-white text-[#1E40AF] shadow-sm dark:bg-[#111C2E] dark:text-blue-400'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2 md:col-span-2">
+              <Filter className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <select
+                value={semesterFilter}
+                onChange={(e) => setSemesterFilter(e.target.value)}
+                aria-label="Filter by semester"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              >
+                <option value="all">All Semesters</option>
+                {semesterOptions.map((sem) => (
+                  <option key={sem} value={sem}>
+                    {sem}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2 md:col-span-2">
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <select
+                value={minRatingFilter}
+                onChange={(e) => setMinRatingFilter(Number(e.target.value))}
+                aria-label="Filter by minimum rating"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+              >
+                <option value={0}>All Ratings</option>
+                <option value={4.5}>4.5+ Stars</option>
+                <option value={4}>4.0+ Stars</option>
+                <option value={3}>3.0+ Stars</option>
+              </select>
+            </div>
+          </div>
+        )}
 
         {qrError && (
           <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
@@ -1259,22 +2177,47 @@ export function FeedbackHistoryView({
             <p className="text-sm text-slate-500 dark:text-slate-400">
               You have not saved or submitted any course evaluations yet.
             </p>
+            <button
+              type="button"
+              onClick={onStartNew}
+              className="mt-3 rounded-lg bg-[#1E40AF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E3A8A]"
+            >
+              Submit First Evaluation
+            </button>
+          </div>
+        ) : filteredHistory.length === 0 ? (
+          <div className="py-10 text-center">
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              No feedback records matched your active search and filter criteria.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setStatusFilter('all');
+                setSemesterFilter('all');
+                setMinRatingFilter(0);
+              }}
+              className="mt-2 text-xs font-semibold text-[#1E40AF] underline dark:text-blue-400"
+            >
+              Clear All Filters
+            </button>
           </div>
         ) : (
           <div className="mt-5 overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                  <th className="py-2.5 font-medium">Subject &amp; Campaign</th>
+                  <th className="py-2.5 font-medium">Subject &amp; Receipt</th>
                   <th className="py-2.5 font-medium">Instructor</th>
-                  <th className="py-2.5 font-medium">Status</th>
+                  <th className="py-2.5 font-medium">Status &amp; Sentiment</th>
                   <th className="py-2.5 text-right font-medium">Overall</th>
-                  <th className="py-2.5 text-right font-medium">Deadline</th>
-                  <th className="py-2.5 text-right font-medium">Receipt, QR &amp; Actions</th>
+                  <th className="py-2.5 text-right font-medium">Updated</th>
+                  <th className="py-2.5 text-right font-medium">Receipt, Timeline &amp; QR</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {history.map((row) => (
+                {filteredHistory.map((row) => (
                   <tr key={row.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                     <td className="py-3 pr-4">
                       <p className="font-medium text-slate-900 dark:text-slate-100">
@@ -1285,8 +2228,10 @@ export function FeedbackHistoryView({
                         · {row.subject_name}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
+                        <span className="font-mono">{row.receipt_number || `SNPSU-REC-${String(row.id).padStart(5, '0')}`}</span>
+                        {' · '}
                         {row.semester_name ? `${row.semester_name} · ` : ''}
-                        {row.form_title} · {row.is_anonymous ? 'Anonymous' : 'Named'}
+                        {row.is_anonymous ? 'Anonymous' : 'Named'}
                       </p>
                     </td>
                     <td className="py-3 pr-4 text-xs text-slate-700 dark:text-slate-300">
@@ -1307,22 +2252,35 @@ export function FeedbackHistoryView({
                         )}
                         {row.status === 'submitted' ? 'Submitted' : 'Draft'}
                       </span>
+                      {row.sentiment && (
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          AI: {row.sentiment}
+                        </p>
+                      )}
                     </td>
                     <td className="py-3 pr-4 text-right font-mono font-semibold tabular-nums text-[#1E40AF] dark:text-blue-400">
                       {row.overall_satisfaction ? `${row.overall_satisfaction.toFixed(1)} / 5` : '—'}
                     </td>
-                    <td className="py-3 pr-4 text-right font-mono text-xs text-slate-500">
-                      {row.close_date}
+                    <td className="py-3 pr-4 text-right font-mono text-xs text-slate-500 tabular-nums">
+                      {String(row.updated_at || row.submitted_at).slice(0, 10)}
                     </td>
                     <td className="py-3 text-right">
                       <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                         <button
                           type="button"
-                          onClick={() => openReceiptModal(row)}
+                          onClick={() => openReceiptModal(row, 'receipt')}
                           className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                         >
                           <Eye className="h-3 w-3" />
                           Receipt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openReceiptModal(row, 'timeline')}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <History className="h-3 w-3" />
+                          Timeline
                         </button>
                         <button
                           type="button"
@@ -1365,20 +2323,18 @@ export function FeedbackHistoryView({
         )}
       </div>
 
+      {/* Receipt & Chronological Submission Audit Timeline Modal */}
       {detailRow && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111C2E]">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111C2E]">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  Submission Receipt · SNPSU-REC-{String(detailRow.id).padStart(5, '0')}
+                  {detailRow.receipt_number || `SNPSU-REC-${String(detailRow.id).padStart(5, '0')}`} · {detailRow.subject_name}
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  {detailRow.roll_number || '24SUUBECS0001'} · {detailRow.subject_code}
-                  {detailRow.short_code ? ` (${detailRow.short_code})` : ''} · {detailRow.subject_name}
-                </p>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Faculty: {detailRow.faculty_name || 'Department Faculty'} · {detailRow.submitted_at}
+                  {detailRow.roll_number || '24SCUBEECS1388'} · {detailRow.subject_code}
+                  {detailRow.short_code ? ` (${detailRow.short_code})` : ''} · {detailRow.faculty_name || 'Department Faculty'}
                 </p>
               </div>
               <button type="button" onClick={() => setDetailRow(null)} className="p-1 text-slate-400 hover:text-slate-600">
@@ -1386,40 +2342,103 @@ export function FeedbackHistoryView({
               </button>
             </div>
 
-            <div className="mt-4 grid grid-cols-1 gap-4 border-t border-b border-slate-200 py-4 sm:grid-cols-12 dark:border-slate-800">
-              <div className="grid grid-cols-2 gap-2.5 text-xs sm:col-span-8">
-                <div>Teaching Quality: <strong className="font-mono">{detailRow.teaching_quality}/5</strong></div>
-                <div>Communication: <strong className="font-mono">{detailRow.communication}/5</strong></div>
-                <div>Punctuality: <strong className="font-mono">{detailRow.punctuality}/5</strong></div>
-                <div>Knowledge: <strong className="font-mono">{detailRow.subject_knowledge}/5</strong></div>
-                <div>Methodology: <strong className="font-mono">{detailRow.methodology}/5</strong></div>
-                <div>Environment: <strong className="font-mono">{detailRow.classroom_environment}/5</strong></div>
-                <div>Infrastructure: <strong className="font-mono">{detailRow.infrastructure}/5</strong></div>
-                <div>Overall: <strong className="font-mono text-[#1E40AF] dark:text-blue-400">{detailRow.overall_satisfaction}/5</strong></div>
-              </div>
-              <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-white p-2.5 sm:col-span-4">
-                {detailQr?.qrDataUrl ? (
-                  <img src={detailQr.qrDataUrl} alt="Submission receipt QR code" className="h-24 w-24" />
-                ) : (
-                  <div className="flex h-24 w-24 items-center justify-center text-[11px] text-slate-400">Loading QR...</div>
-                )}
-                <span className="mt-1 font-mono text-[10px] text-slate-500">
-                  {detailQr?.receiptNumber || `SNPSU-REC-${String(detailRow.id).padStart(5, '0')}`}
-                </span>
-              </div>
+            <div className="mt-4 inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setDetailTab('receipt')}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  detailTab === 'receipt'
+                    ? 'bg-white text-[#1E40AF] shadow-sm dark:bg-[#111C2E] dark:text-blue-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Receipt &amp; QR Breakdown
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetailTab('timeline')}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  detailTab === 'timeline'
+                    ? 'bg-white text-[#1E40AF] shadow-sm dark:bg-[#111C2E] dark:text-blue-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Audit Timeline ({detailRow.timeline?.length || 1})
+              </button>
             </div>
 
-            <p className="mt-4 text-sm leading-relaxed text-slate-700 dark:text-slate-200">
-              {detailRow.comment_text || 'No narrative comment recorded.'}
-            </p>
+            {detailTab === 'receipt' ? (
+              <>
+                <div className="mt-4 grid grid-cols-1 gap-4 border-t border-b border-slate-200 py-4 sm:grid-cols-12 dark:border-slate-800">
+                  <div className="grid grid-cols-2 gap-2.5 text-xs sm:col-span-8">
+                    <div>Teaching Quality: <strong className="font-mono">{detailRow.teaching_quality}/5</strong></div>
+                    <div>Communication: <strong className="font-mono">{detailRow.communication}/5</strong></div>
+                    <div>Punctuality: <strong className="font-mono">{detailRow.punctuality}/5</strong></div>
+                    <div>Knowledge: <strong className="font-mono">{detailRow.subject_knowledge}/5</strong></div>
+                    <div>Methodology: <strong className="font-mono">{detailRow.methodology}/5</strong></div>
+                    <div>Environment: <strong className="font-mono">{detailRow.classroom_environment}/5</strong></div>
+                    <div>Infrastructure: <strong className="font-mono">{detailRow.infrastructure}/5</strong></div>
+                    <div>Overall: <strong className="font-mono text-[#1E40AF] dark:text-blue-400">{detailRow.overall_satisfaction}/5</strong></div>
+                  </div>
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-white p-2.5 sm:col-span-4">
+                    {detailQr?.qrDataUrl ? (
+                      <img src={detailQr.qrDataUrl} alt="Submission receipt QR code" className="h-24 w-24" />
+                    ) : (
+                      <div className="flex h-24 w-24 items-center justify-center text-[11px] text-slate-400">Loading QR...</div>
+                    )}
+                    <span className="mt-1 font-mono text-[10px] text-slate-500">
+                      {detailQr?.receiptNumber || detailRow.receipt_number || `SNPSU-REC-${String(detailRow.id).padStart(5, '0')}`}
+                    </span>
+                  </div>
+                </div>
 
-            {detailQr?.verifyUrl && (
-              <p className="mt-3 break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                Scan QR with Google Scan or open:{' '}
-                <a href={detailQr.verifyUrl} className="text-[#1E40AF] underline dark:text-blue-400">
-                  {detailQr.verifyUrl}
-                </a>
-              </p>
+                <p className="mt-4 text-sm leading-relaxed text-slate-700 dark:text-slate-200">
+                  {detailRow.comment_text || 'No narrative comment recorded.'}
+                </p>
+
+                {detailQr?.verifyUrl && (
+                  <p className="mt-3 break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    Scan QR with Google Scan or open:{' '}
+                    <a href={detailQr.verifyUrl} className="text-[#1E40AF] underline dark:text-blue-400">
+                      {detailQr.verifyUrl}
+                    </a>
+                  </p>
+                )}
+              </>
+            ) : (
+              <div className="mt-4 border-t border-b border-slate-200 py-4 dark:border-slate-800">
+                <ol className="space-y-4">
+                  {(detailRow.timeline && detailRow.timeline.length > 0
+                    ? detailRow.timeline
+                    : [
+                        {
+                          id: 1,
+                          submission_id: detailRow.id,
+                          event_type: detailRow.status === 'submitted' ? ('submitted' as const) : ('draft_saved' as const),
+                          event_title: detailRow.status === 'submitted' ? 'Evaluation Submitted' : 'Draft Saved',
+                          event_detail: `${detailRow.subject_code} · ${detailRow.subject_name}`,
+                          actor_role: 'student',
+                          created_at: detailRow.updated_at || detailRow.submitted_at,
+                        },
+                      ]
+                  ).map((ev, idx) => (
+                    <li key={ev.id || idx} className="flex items-start gap-3">
+                      <div className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-slate-300 bg-slate-50 font-mono text-[11px] font-semibold text-[#1E40AF] dark:border-slate-700 dark:bg-slate-900 dark:text-blue-400">
+                        {idx + 1}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-slate-900 dark:text-white">{ev.event_title}</p>
+                          <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                            {ev.created_at}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">{ev.event_detail}</p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
             )}
 
             <div className="mt-5 flex flex-wrap justify-end gap-2">
@@ -1464,7 +2483,7 @@ export function FeedbackHistoryView({
                   Receipt Verification QR
                 </h3>
                 <p className="mt-1 font-mono text-xs text-[#1E40AF] dark:text-blue-400">
-                  {qrOnlyModal.receiptNumber} · {qrOnlyModal.row.roll_number || '24SUUBECS0001'}
+                  {qrOnlyModal.receiptNumber} · {qrOnlyModal.row.roll_number || '24SCUBEECS1388'}
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {qrOnlyModal.row.subject_code}

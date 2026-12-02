@@ -280,3 +280,55 @@ User Question: ${input.message}`,
     model_name: MODEL_NAME,
   };
 }
+
+export async function refineCommentWithGemini(input: {
+  commentText: string;
+  subjectName: string;
+  overallSatisfaction: number;
+  language: string;
+}): Promise<{ refined_comment: string; constructive_tips: string[]; model_name: string }> {
+  const ai = getGeminiClient();
+  const langMap: Record<string, string> = {
+    en: 'English',
+    hi: 'Hindi',
+    kn: 'Kannada',
+    te: 'Telugu',
+  };
+  const targetLang = langMap[input.language] || 'English';
+
+  const response = await withRetry(() =>
+    ai.models.generateContent({
+      model: MODEL_NAME,
+      contents: `Refine the student's course feedback comment so it is respectful, specific, actionable, and preserves their original meaning and rating (${input.overallSatisfaction}/5).
+Subject: ${input.subjectName}
+Target Language: ${targetLang}
+Original Draft: "${input.commentText}"`,
+      config: {
+        systemInstruction:
+          'You help university students write clear, constructive, respectful course evaluations. Preserve exact facts and sentiment without fabricating praise or complaints.',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            refined_comment: { type: Type.STRING },
+            constructive_tips: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['refined_comment', 'constructive_tips'],
+        },
+      },
+    })
+  );
+
+  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    refined_comment?: string;
+    constructive_tips?: string[];
+  };
+
+  return {
+    refined_comment: (parsed.refined_comment || input.commentText).trim(),
+    constructive_tips: Array.isArray(parsed.constructive_tips) ? parsed.constructive_tips.slice(0, 3) : [],
+    model_name: MODEL_NAME,
+  };
+}
+

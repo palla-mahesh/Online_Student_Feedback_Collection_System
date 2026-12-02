@@ -15,6 +15,7 @@ import {
   analyzeSubmissionWithGemini,
   chatAssistantWithGemini,
   generateInsightsWithGemini,
+  refineCommentWithGemini,
 } from './geminiService.ts';
 import { buildExportZipBuffer, getFlaskMysqlVercelFiles } from './exportBundle.ts';
 
@@ -73,7 +74,7 @@ function ensureSubmissionReceiptToken(submissionId: number, currentToken: unknow
   return nextToken;
 }
 
-const ENROLLMENT_FORMAT_REGEX = /^\d{2}SUU[A-Z]{2,6}\d{4}$/;
+const ENROLLMENT_FORMAT_REGEX = /^\d{2}(?:SUU|SCU)[A-Z]{2,8}\d{4}$/;
 const DEPT_PROGRAM_INFIX: Record<string, string> = {
   CSE: 'BECS',
   ISE: 'BEIS',
@@ -516,7 +517,7 @@ apiRouter.post('/auth/register', authLimiter, (req, res) => {
   if (cleanRoll && !ENROLLMENT_FORMAT_REGEX.test(cleanRoll)) {
     res.status(400).json({
       error:
-        'Enrollment number (SRN) must match the 24SUUBECS0001 format (2-digit year + SUU + program code + 4-digit sequence, e.g. 24SUUBECS0001).',
+        'Enrollment number (SRN) must match the 24SCUBEECS1388 or 24SUUBECS0001 format (2-digit year + SCU/SUU + program code + 4-digit sequence).',
     });
     return;
   }
@@ -965,7 +966,7 @@ apiRouter.put('/students/profile', requireAuth, requireRole('student'), (req: Au
     if (!ENROLLMENT_FORMAT_REGEX.test(normalized)) {
       res.status(400).json({
         error:
-          'Enrollment number (SRN) must match the 24SUUBECS0001 format (2-digit year + SUU + program code + 4-digit sequence).',
+          'Enrollment number (SRN) must match the 24SCUBEECS1388 or 24SUUBECS0001 format (2-digit year + SCU/SUU + program code + 4-digit sequence).',
       });
       return;
     }
@@ -2030,6 +2031,43 @@ apiRouter.post('/feedback/submit', requireAuth, requireRole('student'), async (r
          updated_at = datetime('now')`
     ).run(form.id, student.id, subject.id, subject.faculty_id, student.proctor_faculty_id, reqStatus, reqStatus);
 
+    const insTimeline = db.prepare(
+      `INSERT INTO submission_timeline_events (submission_id, event_type, event_title, event_detail, actor_role)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+    if (cleanStatus === 'draft') {
+      insTimeline.run(
+        submissionId,
+        'draft_saved',
+        existing ? 'Draft Updated' : 'Draft Saved',
+        `Saved draft evaluation (${cleanRatings.overall_satisfaction.toFixed(1)}/5 overall) for ${subject.name}.`,
+        'student'
+      );
+    } else if (existing && existing.status === 'submitted') {
+      insTimeline.run(
+        submissionId,
+        'updated',
+        'Evaluation Updated Before Deadline',
+        `Updated submitted evaluation (${cleanRatings.overall_satisfaction.toFixed(1)}/5 overall) for ${subject.name}.`,
+        'student'
+      );
+    } else {
+      insTimeline.run(
+        submissionId,
+        'submitted',
+        'Evaluation Submitted',
+        `Submitted ${cleanAnon ? 'anonymously' : 'with student identity'} (${cleanRatings.overall_satisfaction.toFixed(1)}/5 overall) for ${subject.name}.`,
+        'student'
+      );
+      insTimeline.run(
+        submissionId,
+        'receipt_issued',
+        'QR Verification Receipt Issued',
+        `Issued receipt SNPSU-REC-${String(submissionId).padStart(5, '0')} with scannable QR verification.`,
+        'system'
+      );
+    }
+
     return submissionId;
   });
 
@@ -2072,6 +2110,10 @@ apiRouter.post('/feedback/submit', requireAuth, requireRole('student'), async (r
         JSON.stringify(aiRes.key_phrases),
         aiRes.model_name
       );
+      db.prepare(
+        `INSERT INTO submission_timeline_events (submission_id, event_type, event_title, event_detail, actor_role)
+         VALUES (?, 'ai_analyzed', 'AI Sentiment Tagged', ?, 'system')`
+      ).run(submissionId, `Classified as ${aiRes.sentiment} under ${aiRes.primary_category}.`);
       aiStatus = aiRes.sentiment;
     } catch (aiErr) {
       console.warn('Auto AI sentiment skipped:', aiErr instanceof Error ? aiErr.message : aiErr);
@@ -2080,6 +2122,7 @@ apiRouter.post('/feedback/submit', requireAuth, requireRole('student'), async (r
 
   res.status(existing ? 200 : 201).json({
     submission_id: submissionId,
+    receipt_number: `SNPSU-REC-${String(submissionId).padStart(5, '0')}`,
     status: cleanStatus,
     ai_sentiment: aiStatus,
     message:
@@ -2092,7 +2135,25 @@ apiRouter.post('/feedback/submit', requireAuth, requireRole('student'), async (r
 apiRouter.get('/feedback/history', requireAuth, requireRole('student'), (req: AuthenticatedRequest, res) => {
   const student = db.prepare('SELECT id FROM students WHERE user_id = ?').get(req.user!.sub) as { id: number } | undefined;
   if (!student) {
-    res.json({ history: [] });
+    res.json({
+      history: [],
+      summary: {
+        total_entries: 0,
+        submitted_count: 0,
+        draft_count: 0,
+        avg_overall: null,
+        dimension_averages: {
+          teaching_quality: 0,
+          communication: 0,
+          punctuality: 0,
+          subject_knowledge: 0,
+          methodology: 0,
+          classroom_environment: 0,
+          infrastructure: 0,
+          overall_satisfaction: 0,
+        },
+      },
+    });
     return;
   }
 
@@ -2104,7 +2165,8 @@ apiRouter.get('/feedback/history', requireAuth, requireRole('student'), (req: Au
               c.code AS course_code, c.name AS course_name, sem.name AS semester_name,
               stu.roll_number, d.name AS department_name, u.full_name AS faculty_name,
               r.teaching_quality, r.communication, r.punctuality, r.subject_knowledge,
-              r.methodology, r.classroom_environment, r.infrastructure, r.overall_satisfaction
+              r.methodology, r.classroom_environment, r.infrastructure, r.overall_satisfaction,
+              ai.sentiment, ai.primary_category, ai.urgency_level
        FROM feedback_submissions fs
        JOIN feedback_forms ff ON ff.id = fs.form_id
        JOIN students stu ON stu.id = fs.student_id
@@ -2115,18 +2177,57 @@ apiRouter.get('/feedback/history', requireAuth, requireRole('student'), (req: Au
        LEFT JOIN faculty f ON f.id = fs.faculty_id
        LEFT JOIN users u ON u.id = f.user_id
        LEFT JOIN feedback_ratings r ON r.submission_id = fs.id
+       LEFT JOIN ai_sentiment_analysis ai ON ai.submission_id = fs.id
        WHERE fs.student_id = ?
        ORDER BY fs.updated_at DESC`
     )
-    .all(student.id) as Array<{ close_date: string; is_active: number }>;
+    .all(student.id) as Array<Record<string, unknown> & { id: number; status: string; close_date: string; is_active: number }>;
+
+  const timelineStmt = db.prepare(
+    `SELECT id, submission_id, event_type, event_title, event_detail, actor_role, created_at
+     FROM submission_timeline_events
+     WHERE submission_id = ?
+     ORDER BY id ASC`
+  );
+  const respStmt = db.prepare(
+    `SELECT question_id, response_value, numeric_score FROM feedback_responses WHERE submission_id = ?`
+  );
 
   const today = new Date().toISOString().slice(0, 10);
   const enriched = rows.map((row) => ({
     ...row,
+    receipt_number: `SNPSU-REC-${String(row.id).padStart(5, '0')}`,
     can_edit: row.is_active === 1 && today <= row.close_date,
+    timeline: timelineStmt.all(row.id),
+    custom_responses: respStmt.all(row.id),
   }));
 
-  res.json({ history: enriched });
+  const submittedRows = rows.filter((r) => r.status === 'submitted');
+  const draftRows = rows.filter((r) => r.status === 'draft');
+  const ratedRows = rows.filter((r) => Number(r.overall_satisfaction) > 0);
+  const avgKey = (key: string) =>
+    ratedRows.length > 0
+      ? Math.round((ratedRows.reduce((acc, r) => acc + Number(r[key] || 0), 0) / ratedRows.length) * 100) / 100
+      : 0;
+
+  const summary = {
+    total_entries: rows.length,
+    submitted_count: submittedRows.length,
+    draft_count: draftRows.length,
+    avg_overall: ratedRows.length > 0 ? avgKey('overall_satisfaction') : null,
+    dimension_averages: {
+      teaching_quality: avgKey('teaching_quality'),
+      communication: avgKey('communication'),
+      punctuality: avgKey('punctuality'),
+      subject_knowledge: avgKey('subject_knowledge'),
+      methodology: avgKey('methodology'),
+      classroom_environment: avgKey('classroom_environment'),
+      infrastructure: avgKey('infrastructure'),
+      overall_satisfaction: avgKey('overall_satisfaction'),
+    },
+  };
+
+  res.json({ history: enriched, summary });
 });
 
 function loadOwnedSubmissionReceipt(submissionId: number, req: AuthenticatedRequest) {
@@ -2451,6 +2552,157 @@ apiRouter.get('/feedback/history/export/csv', requireAuth, requireRole('student'
   res.setHeader('Content-Disposition', `attachment; filename="${student.roll_number}_feedback_history.csv"`);
   res.send(lines.join('\n'));
 });
+
+apiRouter.get(
+  '/feedback/history/consolidated.pdf',
+  requireAuth,
+  requireRole('student'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const student = db
+      .prepare(
+        `SELECT stu.id, stu.roll_number, u.full_name AS student_name, u.email,
+                d.name AS department_name, c.code AS course_code, c.name AS course_name,
+                sem.name AS semester_name, pu.full_name AS proctor_name
+         FROM students stu
+         JOIN users u ON u.id = stu.user_id
+         JOIN departments d ON d.id = stu.department_id
+         JOIN courses c ON c.id = stu.course_id
+         JOIN semesters sem ON sem.id = stu.semester_id
+         LEFT JOIN faculty pf ON pf.id = stu.proctor_faculty_id
+         LEFT JOIN users pu ON pu.id = pf.user_id
+         WHERE stu.user_id = ?`
+      )
+      .get(req.user!.sub) as
+      | {
+          id: number;
+          roll_number: string;
+          student_name: string;
+          email: string;
+          department_name: string;
+          course_code: string;
+          course_name: string;
+          semester_name: string;
+          proctor_name: string | null;
+        }
+      | undefined;
+
+    if (!student) {
+      res.status(404).json({ error: 'Student enrollment record not found.' });
+      return;
+    }
+
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+    const semFilter = typeof req.query.semester === 'string' ? req.query.semester.trim() : 'all';
+    const qFilter = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+    let rows = db
+      .prepare(
+        `SELECT fs.id, fs.status, fs.is_anonymous, fs.comment_text, fs.receipt_token, fs.submitted_at,
+                ff.title AS form_title, sub.code AS subject_code, sub.short_code, sub.name AS subject_name,
+                sem.name AS semester_name, fu.full_name AS faculty_name,
+                r.teaching_quality, r.communication, r.punctuality, r.subject_knowledge,
+                r.methodology, r.classroom_environment, r.infrastructure, r.overall_satisfaction,
+                ai.sentiment
+         FROM feedback_submissions fs
+         JOIN feedback_forms ff ON ff.id = fs.form_id
+         JOIN subjects sub ON sub.id = fs.subject_id
+         JOIN semesters sem ON sem.id = sub.semester_id
+         LEFT JOIN faculty f ON f.id = fs.faculty_id
+         LEFT JOIN users fu ON fu.id = f.user_id
+         LEFT JOIN feedback_ratings r ON r.submission_id = fs.id
+         LEFT JOIN ai_sentiment_analysis ai ON ai.submission_id = fs.id
+         WHERE fs.student_id = ?
+         ORDER BY fs.updated_at DESC`
+      )
+      .all(student.id) as Array<Record<string, unknown> & { id: number }>;
+
+    if (statusFilter === 'submitted' || statusFilter === 'draft') {
+      rows = rows.filter((r) => r.status === statusFilter);
+    }
+    if (semFilter !== 'all' && semFilter.length > 0) {
+      rows = rows.filter((r) => String(r.semester_name || '') === semFilter);
+    }
+    if (qFilter) {
+      rows = rows.filter((r) =>
+        `${r.subject_code} ${r.subject_name} ${r.faculty_name ?? ''} ${r.comment_text ?? ''}`
+          .toLowerCase()
+          .includes(qFilter)
+      );
+    }
+
+    const origin = resolvePublicOrigin(req);
+    const verifyPortalUrl = `${origin}/?srn=${encodeURIComponent(student.roll_number)}`;
+    const qrBuffer = await QRCode.toBuffer(verifyPortalUrl, { width: 130, margin: 1, errorCorrectionLevel: 'M' });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="SNPSU_Feedback_Transcript_${student.roll_number}.pdf"`
+    );
+
+    const doc = new PDFDocument({ margin: 44, size: 'A4' });
+    doc.pipe(res);
+
+    const topY = doc.y;
+    doc.fontSize(18).fillColor('#0B192C').text('Sapthagiri NPS University');
+    doc.fontSize(11).fillColor('#1E40AF').text('Consolidated Student Feedback Submission Transcript');
+    doc.moveDown(0.4);
+    doc.fontSize(9.5).fillColor('#1E293B');
+    doc.text(`Student: ${student.student_name}   |   SRN: ${student.roll_number}`);
+    doc.text(`Program: ${student.course_code} — ${student.course_name} (${student.department_name})`);
+    doc.text(`Enrolled Semester: ${student.semester_name}   |   Proctor: ${student.proctor_name || 'Assigned Faculty'}`);
+    doc.text(`Generated On: ${new Date().toISOString().slice(0, 19).replace('T', ' ')} UTC   |   Records: ${rows.length}`);
+    doc.image(qrBuffer, 452, topY, { width: 92, height: 92 });
+
+    doc.y = Math.max(doc.y, topY + 104);
+    doc.moveTo(44, doc.y).lineTo(551, doc.y).strokeColor('#CBD5E1').lineWidth(0.8).stroke();
+    doc.moveDown(0.7);
+
+    const submittedCount = rows.filter((r) => r.status === 'submitted').length;
+    const avgOverall =
+      rows.length > 0
+        ? (rows.reduce((sum, r) => sum + Number(r.overall_satisfaction || 0), 0) / rows.length).toFixed(2)
+        : 'N/A';
+    doc
+      .fontSize(10)
+      .fillColor('#0B192C')
+      .text(`Summary: ${submittedCount} Submitted / ${rows.length - submittedCount} Draft(s)   |   Average Overall Score: ${avgOverall} / 5.00`);
+    doc.moveDown(0.7);
+
+    if (rows.length === 0) {
+      doc.fontSize(10).fillColor('#475569').text('No feedback submissions matched the selected filters.');
+    } else {
+      rows.forEach((r, idx) => {
+        if (doc.y > 700) {
+          doc.addPage();
+        }
+        const recNo = `SNPSU-REC-${String(r.id).padStart(5, '0')}`;
+        doc
+          .fontSize(10.5)
+          .fillColor('#0B192C')
+          .text(`${idx + 1}. ${r.subject_code}${r.short_code ? ` (${r.short_code})` : ''} · ${r.subject_name}`);
+        doc
+          .fontSize(8.8)
+          .fillColor('#475569')
+          .text(
+            `Receipt: ${recNo}   |   Faculty: ${r.faculty_name || 'Department Faculty'}   |   ${r.semester_name}   |   Status: ${String(r.status).toUpperCase()} (${r.is_anonymous ? 'Anonymous' : 'Named'})`
+          );
+        doc
+          .fontSize(8.8)
+          .fillColor('#1E40AF')
+          .text(
+            `Ratings — Teaching: ${r.teaching_quality}/5 · Comm: ${r.communication}/5 · Knowledge: ${r.subject_knowledge}/5 · Infra: ${r.infrastructure}/5 · Overall: ${r.overall_satisfaction}/5`
+          );
+        if (r.comment_text) {
+          doc.fontSize(8.8).fillColor('#334155').text(`Comment: ${String(r.comment_text)}`);
+        }
+        doc.moveDown(0.55);
+      });
+    }
+
+    doc.end();
+  }
+);
 
 apiRouter.get('/feedback/details', requireAuth, (req: AuthenticatedRequest, res) => {
   const id = Number(req.query.id);
@@ -2909,7 +3161,8 @@ apiRouter.post('/admin/students', requireAuth, requireRole('admin'), (req: Authe
   }
   if (cleanRoll && !ENROLLMENT_FORMAT_REGEX.test(cleanRoll)) {
     res.status(400).json({
-      error: 'SRN must match the 4-digit 24SUUBECS0001 format (2-digit year + SUU + program code + 4-digit sequence).',
+      error:
+        'SRN must match the 4-digit 24SCUBEECS1388 or 24SUUBECS0001 format (2-digit year + SCU/SUU + program code + 4-digit sequence).',
     });
     return;
   }
@@ -3749,6 +4002,33 @@ apiRouter.get('/ai/insights', requireAuth, (_req, res) => {
 apiRouter.get('/ai/recommendations', requireAuth, (_req, res) => {
   const recommendations = db.prepare('SELECT * FROM ai_recommendations ORDER BY id DESC LIMIT 30').all();
   res.json({ recommendations });
+});
+
+apiRouter.post('/ai/refine-comment', requireAuth, aiLimiter, async (req: AuthenticatedRequest, res) => {
+  const { comment_text, subject_name = 'University Course', overall_satisfaction = 4, language = 'en' } = req.body ?? {};
+  const cleanText = typeof comment_text === 'string' ? comment_text.trim() : '';
+  if (cleanText.length < 6) {
+    res.status(400).json({ error: 'Please write or dictate at least a short draft note before refining.' });
+    return;
+  }
+  if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'MY_GEMINI_API_KEY') {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured in Settings > Secrets. Use the Guided Prompt starters above or configure your Gemini key to enable AI comment refinement.',
+    });
+    return;
+  }
+  try {
+    const result = await refineCommentWithGemini({
+      commentText: cleanText.slice(0, 2000),
+      subjectName: String(subject_name).slice(0, 160),
+      overallSatisfaction: Math.min(5, Math.max(1, Number(overall_satisfaction) || 4)),
+      language: String(language || 'en'),
+    });
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to refine feedback comment.';
+    res.status(502).json({ error: message });
+  }
 });
 
 apiRouter.patch('/ai/recommendations/:id/review', requireAuth, requireRole('admin'), (req: AuthenticatedRequest, res) => {
